@@ -9,10 +9,14 @@ plane later.
 from __future__ import annotations
 
 import contextlib
+import re
 import shlex
+import time
 from pathlib import Path
 
 import libtmux
+
+from fleetview.spawn.trust import is_trust_dialog
 
 #: Detached sessions default to 80x24. Some CLI TUIs fail to repaint after the
 #: SIGWINCH that arrives when the operator later attaches at their real terminal
@@ -95,6 +99,55 @@ def capture_pane(session: libtmux.Session, *, lines: int = 200) -> str:
     if pane is None:
         return ""
     return "\n".join(pane.cmd("capture-pane", "-p", "-S", f"-{lines}").stdout)
+
+
+# --- steering: the one way text goes into a pane -----------------------------
+
+
+class PromptRefusedError(RuntimeError):
+    """Raised instead of typing into a pane it is not safe to type into."""
+
+
+#: The input guard. Phase 0 F1: the workspace trust dialog's preselected answer
+#: is "No, exit", so an Enter sent at it kills the agent.
+#:
+#: Item 2 shipped this as "any pane mentioning trust". That was safe while
+#: nothing but the smoke run typed. Once mail is delivered into panes, an agent
+#: whose screen merely *discussed* trust would have every message refused. So
+#: it now keys on the dangerous thing itself, the "No, exit" option, matched
+#: loosely (any case or spacing). It is still broader than the pinned detector
+#: (`spawn.trust`), so a reworded dialog that keeps that option is still refused.
+_TRUST_GUARD_RE = re.compile(r"no,\s*exit", re.IGNORECASE)
+
+
+def send_prompt(session, text: str, *, pause: float = 3.0, sleep=time.sleep) -> None:
+    """Type ``text`` into a session's pane and submit it.
+
+    Phase 0 F2 is the reason for every step here. Without ``-l`` tmux parses
+    the text as key names, and the result was a *malformed turn that reported
+    success* -- the model answered "No response requested." So: literal text,
+    a pause, then ``Enter`` as its own keystroke. This function does not
+    confirm the turn landed; the caller must, from a ``UserPromptSubmit``
+    carrying the text, because "sent" is not "received".
+
+    It refuses outright rather than sending at a pane that looks like the
+    trust dialog (see ``_TRUST_GUARD_RE``).
+    """
+    if not text or "\n" in text or text.startswith("-"):
+        # A newline would submit early; a leading dash would be read as a flag.
+        raise PromptRefusedError("prompt must be one line and must not start with '-'")
+    pane = session.active_window.active_pane
+    if pane is None:
+        raise PromptRefusedError("session has no active pane")
+    screen = "\n".join(pane.cmd("capture-pane", "-p").stdout)
+    if _TRUST_GUARD_RE.search(screen) or is_trust_dialog(screen):
+        raise PromptRefusedError(
+            "the pane is showing the workspace trust dialog; refusing to type into it. Its default answer "
+            f"is 'No, exit' (Phase 0 F1). Answer it yourself: tmux attach -t {session.name}"
+        )
+    pane.cmd("send-keys", "-l", text)
+    sleep(pause)
+    pane.cmd("send-keys", "Enter")
 
 
 # --- the terminal tap (channel B) -------------------------------------------

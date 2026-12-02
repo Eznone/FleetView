@@ -13,11 +13,13 @@ the single copy, so without it there is no way to inspect a run without the UI.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import secrets
 import re
 import stat
+import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -26,7 +28,12 @@ import typer
 
 from fleetview.config import DIR_MODE, Settings
 from fleetview.fsguard import SLOW_FILESYSTEMS, SlowFilesystemError, filesystem_type
-from fleetview.hook.install import write_agent_settings
+from fleetview.hook.install import (
+    WORKER_ALLOWED_TOOLS,
+    write_agent_mcp_config,
+    write_agent_settings,
+    write_brain_files,
+)
 from fleetview.hook.shim import post_json
 from fleetview.terminal.paths import (
     UnsafeAgentIdError,
@@ -35,6 +42,7 @@ from fleetview.terminal.paths import (
     seek_back,
     total_bytes,
 )
+from fleetview.spawn import cap
 from fleetview.spawn.env import build_agent_env
 from fleetview.spawn.resolve import resolve_cli_binary, user_path
 from fleetview.spawn.tmux import AgentSpawnError, create_agent_session
@@ -79,6 +87,22 @@ def spike(
     resume: str | None = typer.Option(None, "--resume", help="Resume a prior session id."),
     name: str | None = typer.Option(None, "--name", help="tmux session name."),
     hooks: bool = typer.Option(False, "--hooks", help="Install FleetView's hooks for this agent."),
+    mcp: bool = typer.Option(
+        False, "--mcp",
+        help="Give the agent fleetview-mcp, so it can report results and message the fleet.",
+    ),
+    model: str | None = typer.Option(
+        None, "--model",
+        help="Passed through to the CLI's own --model. Unset means the CLI's default.",
+    ),
+    max_agents: int | None = typer.Option(
+        None, "--max-agents",
+        help="Concurrency cap for this one spawn. Above the configured cap it needs --acknowledge.",
+    ),
+    acknowledge: str | None = typer.Option(
+        None, "--acknowledge",
+        help=f'Required to exceed the configured cap: the exact text "{cap.ACKNOWLEDGEMENT}".',
+    ),
 ) -> None:
     """Spawn one agent CLI in a detached tmux session."""
     if provider not in PROVIDER_ARGV:
@@ -95,8 +119,70 @@ def spike(
     argv = [binary, *PROVIDER_ARGV[provider]]
     if resume:
         argv += ["--resume", resume]
+    if model:
+        # Passed through verbatim and never defaulted: the CLI resolves its own
+        # aliases, and a guessed name would fail at the vendor, not here. Both
+        # `claude` and `codex` spell the flag `--model`.
+        argv += ["--model", model]
 
     settings = Settings.from_env()
+    if settings.max_concurrent_agents_requested is not None:
+        typer.secho(
+            f"  note: FLEETVIEW_MAX_CONCURRENT_AGENTS={settings.max_concurrent_agents_requested} "
+            f"is ignored above {settings.max_concurrent_active_agents}; the environment can lower "
+            f"the cap but never raise it. Use --max-agents with --acknowledge.",
+            fg=typer.colors.YELLOW,
+        )
+
+    # Count, check and spawn under one lock, so two spikes racing from two
+    # terminals cannot both see room for one more (spawn.cap.spawn_lock).
+    with cap.spawn_lock(settings.home):
+        _spawn_within_cap(
+            provider=provider, cwd=cwd, session_name=session_name, binary=binary,
+            argv=argv, hooks=hooks, mcp=mcp, settings=settings,
+            max_agents=max_agents, acknowledge=acknowledge,
+        )
+
+
+def _spawn_within_cap(
+    *, provider, cwd, session_name, binary, argv, hooks, mcp, settings, max_agents, acknowledge
+) -> None:
+    try:
+        decision = cap.check_spawn(
+            configured=settings.max_concurrent_active_agents,
+            live=cap.count_live_agents(),
+            requested=max_agents,
+            acknowledgement=acknowledge,
+        )
+    except cap.CapError as exc:
+        typer.secho(f"spawn refused: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(1) from exc
+
+    if decision.overridden:
+        # Recorded *before* the spawn and refused if it cannot be: an agent
+        # over the cap with no record of the acknowledgement is exactly the
+        # silent scale creep §8.5 requirement 1 exists to prevent.
+        reply = post_json(
+            cap.override_payload(decision, agent_id=session_name,
+                                 acknowledgement=acknowledge or ""),
+            str(settings.socket_path),
+            endpoint=cap.OVERRIDE_ENDPOINT,
+        )
+        if not reply or not reply.get("recorded"):
+            detail = (reply or {}).get("detail", f"no daemon at {settings.socket_path}")
+            typer.secho(
+                f"spawn refused: going past the cap of {decision.configured} must be recorded "
+                f"in the event log, and it could not be ({detail}). "
+                f"Remedy: start the daemon (fleetview daemon) and retry.",
+                fg=typer.colors.RED, err=True,
+            )
+            raise typer.Exit(1)
+        typer.secho(
+            f"  override recorded: agent {decision.live + 1} of a configured cap of "
+            f"{decision.configured} (acknowledged)",
+            fg=typer.colors.YELLOW,
+        )
+
     agent_env = {
         "FLEETVIEW_AGENT_ID": session_name,
         "FLEETVIEW_HOME": str(settings.home),
@@ -113,6 +199,14 @@ def spike(
         settings_path = write_agent_settings(session_name, settings=settings)
         argv += ["--settings", str(settings_path)]
 
+    mcp_path = None
+    if mcp:
+        if provider != "claude":
+            raise typer.BadParameter(f"--mcp is Claude-only for now (got {provider!r})")
+        mcp_path = write_agent_mcp_config(session_name, settings=settings)
+        argv += ["--mcp-config", str(mcp_path),
+                 "--allowedTools", ",".join(WORKER_ALLOWED_TOOLS)]
+
     env = build_agent_env(dict(os.environ), agent_env=agent_env)
 
     try:
@@ -128,6 +222,8 @@ def spike(
     typer.echo(f"  kill     tmux kill-session -t {session_name}")
     if settings_path:
         typer.echo(f"  hooks    {settings_path}")
+    if mcp_path:
+        typer.echo(f"  mcp      {mcp_path}")
 
     # Register the pane tap with the daemon. Fail-open, exactly like the hook
     # shim: a daemon that is down must never be able to fail a spawn, because
@@ -149,6 +245,29 @@ def spike(
     typer.echo()
     typer.echo("  Transcript should appear under:")
     typer.echo(f"    ~/.claude/projects/{str(cwd).replace('/', '-').replace('.', '-')}/")
+
+
+@app.command()
+def brain(
+    agent_id: str = typer.Option("brain", "--agent-id", help="How the brain appears on the canvas."),
+) -> None:
+    """Prepare your own Claude session to attach as the brain (§3.3.1).
+
+    Writes two files under FleetView's data directory and prints the command to
+    start your session with them. Nothing is written into ~/.claude, a
+    project's .claude/ or your MCP registry -- the session gets FleetView only
+    for as long as it was launched with these flags.
+    """
+    settings = Settings.from_env()
+    settings_path, mcp_path = write_brain_files(agent_id, settings=settings)
+    typer.secho(f"brain files for {agent_id!r}", fg=typer.colors.GREEN)
+    typer.echo(f"  hooks  {settings_path}")
+    typer.echo(f"  mcp    {mcp_path}")
+    typer.echo()
+    typer.echo("  Start your session with:")
+    typer.echo(f"    claude --settings {settings_path} --mcp-config {mcp_path}")
+    typer.echo()
+    typer.echo("  Results from workers join your next prompt, or arrive when you call list_agents.")
 
 
 @app.command()
@@ -231,6 +350,30 @@ async def _tail(settings, run, agent, event_type, grep, limit, follow) -> None:
         await conn.close()
 
 
+@events_app.command("contract")
+def events_contract(
+    brain: str = typer.Option("brain", "--brain", help="The brain's agent id."),
+    run: str | None = typer.Option(None, "--run", help="Limit to one run id."),
+) -> None:
+    """Gate 3a's contract check: did the brain sleep or poll while waiting?"""
+    from fleetview.gate import contract_check
+
+    settings = Settings.from_env()
+    if not settings.db_path.exists():
+        typer.secho(f"no event store at {settings.db_path}", fg=typer.colors.YELLOW, err=True)
+        raise typer.Exit(1)
+
+    async def _load():
+        conn = await connect(settings.db_path)
+        try:
+            return await EventStore(conn, settings=settings).fetch(run_id=run, limit=100000)
+        finally:
+            await conn.close()
+
+    report = contract_check(asyncio.run(_load()), brain=brain)
+    print(json.dumps(report.to_dict(), indent=2))
+
+
 def _emit(event) -> None:
     print(json.dumps(event.to_wire(), separators=(",", ":")), flush=True)
 
@@ -253,8 +396,9 @@ def init() -> None:
     typer.echo(f"  fifos    {settings.fifo_dir}")
     typer.echo(f"  agents   max {settings.max_concurrent_active_agents} concurrent")
 
-    # Printed rather than assumed: these bytes are unredacted until Phase 6, so
-    # the mode is the mitigation and the operator should be able to see it.
+    # Printed rather than assumed: the files on disk are never redacted (only
+    # the browser view is), so the mode is the mitigation and the operator
+    # should be able to see it.
     for label, directory in (("home", settings.home),
                              ("terminal", settings.terminal_log_dir),
                              ("fifos", settings.fifo_dir)):
@@ -444,6 +588,76 @@ def terminal_detach(agent: str = typer.Argument(..., help="Agent id.")) -> None:
         typer.secho(f"no daemon at {settings.socket_path}", fg=typer.colors.RED, err=True)
         raise typer.Exit(1)
     typer.echo("detached" if reply.get("detached") else f"{agent} was not tapped")
+
+
+@terminal_app.command("snapshot")
+def terminal_snapshot(
+    agent: str = typer.Argument(..., help="Agent id."),
+    label: str = typer.Option("snapshot", "--label", help="e.g. quota, trust, crash."),
+    out: Path | None = typer.Option(None, "--out", help="Directory to write into."),
+) -> None:
+    """Save what an agent's screen shows right now, for pinning as a fixture.
+
+    Made for the unscheduled moment (HANDOFF item 6). When a real quota wall
+    appears, run this *before* anything else changes the screen. It reads the
+    pane (`capture-pane` only, never input) and copies the tail of the captured
+    terminal bytes, then says where it put them. Review the files for secrets
+    before copying any into tests/fixtures/.
+    """
+    import libtmux
+
+    from fleetview.spawn.tmux import find_agent_sessions
+
+    settings = Settings.from_env()
+    session_name = find_agent_sessions().get(agent)
+    if session_name is None:
+        typer.secho(f"no live tmux session for agent {agent!r}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(1)
+    session = libtmux.Server().sessions.get(session_name=session_name, default=None)
+    pane = session.active_window.active_pane if session else None
+    if pane is None:
+        typer.secho(f"session {session_name!r} has no active pane", fg=typer.colors.RED, err=True)
+        raise typer.Exit(1)
+
+    stamp = datetime.now().strftime("%Y%m%dT%H%M%S")
+    directory = (out or settings.home / "captures") / f"{label}-{agent}-{stamp}"
+    directory.mkdir(parents=True, exist_ok=True)
+
+    def capture(*flags: str) -> str:
+        return "\n".join(pane.cmd("capture-pane", "-p", *flags).stdout)
+
+    (directory / "screen.txt").write_text(capture())
+    (directory / "screen.ansi").write_text(capture("-e"))
+    (directory / "scrollback.txt").write_text(capture("-S", "-2000"))
+
+    segments = list_segments(agent_log_dir(settings, agent))
+    if segments:
+        path, offset = seek_back(segments, 65536)
+        tail = b""
+        for segment in segments[segments.index(path):]:
+            with open(segment, "rb") as fh:
+                fh.seek(offset if segment == path else 0)
+                tail += fh.read()
+        (directory / "terminal-tail.bin").write_bytes(tail)
+
+    binary = None
+    with contextlib.suppress(Exception):
+        binary = resolve_cli_binary(os.environ.get("FLEETVIEW_PROVIDER", "claude"))
+    version = ""
+    if binary:
+        with contextlib.suppress(Exception):
+            version = subprocess.run([binary, "--version"], capture_output=True, text=True,
+                                     timeout=20).stdout.strip()
+    (directory / "meta.json").write_text(json.dumps({
+        "agent": agent, "session": session_name, "label": label,
+        "captured_at": datetime.now().astimezone().isoformat(), "cli_version": version,
+    }, indent=2))
+
+    typer.secho(f"saved to {directory}", fg=typer.colors.GREEN)
+    typer.echo("  screen.txt / screen.ansi / scrollback.txt"
+               + (" / terminal-tail.bin" if segments else "") + " / meta.json")
+    typer.secho("  Review for secrets before copying anything into tests/fixtures/.",
+                fg=typer.colors.YELLOW)
 
 
 @terminal_app.command("selftest")

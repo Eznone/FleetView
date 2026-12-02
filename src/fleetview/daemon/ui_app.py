@@ -10,8 +10,9 @@ replaces it is a split rather than a weakening:
 - This app is **read-only**, and `test_no_mutating_route_is_reachable_over_tcp`
   enforces that by walking the route table rather than trusting review.
 - The bind is loopback, and refused otherwise (`check_ui_host`) rather than
-  merely defaulted -- because the terminal plane serves pane bytes verbatim and
-  unredacted until Phase 6, and those can contain a sign-in URL an agent echoed.
+  merely defaulted. Redaction (`fleetview.redact`) scrubs *known* secret
+  shapes from everything this app sends, but anything without a recognisable
+  shape, such as a sign-in URL an agent echoed, still passes through.
 
 Loopback is not on its own access control: any page the operator visits can
 resolve a name to 127.0.0.1 and reach this port. So `LoopbackGuard` validates
@@ -39,6 +40,8 @@ from starlette.datastructures import Headers, State
 
 from fleetview.config import Settings
 from fleetview.projection import PROJECTION_TOPIC
+from fleetview.redact import StreamRedactor, redact_bytes, redact_obj
+from fleetview.spawn.cap import cap_health
 from fleetview.terminal.paths import (
     UnsafeAgentIdError,
     agent_log_dir,
@@ -63,6 +66,8 @@ log = logging.getLogger(__name__)
 #: file authoritative exactly as §2.5 intends. The cost is this much latency on
 #: pane bytes, which no gate measures -- §7's <100 ms budget is node *state*.
 TERMINAL_POLL_MS = 100
+#: Flush a held possible-token fragment after this many quiet polls (~300 ms).
+REDACT_IDLE_FLUSH_POLLS = 3
 
 #: Nothing is served from here without a Host header in this set.
 def _allowed_hosts(host: str, port: int) -> set[str]:
@@ -91,9 +96,9 @@ def check_ui_host(host: str) -> None:
     if address is None or not address.is_loopback:
         raise UiHostNotLoopbackError(
             f"refusing to bind the FleetView UI to {host!r}: it is not a loopback address.\n"
-            "The UI serves captured terminal bytes verbatim and unredacted "
-            "(redaction is Phase 6), which can include a sign-in URL or a token "
-            "an agent echoed to its screen.\n"
+            "The UI serves captured terminal bytes. Known token shapes are "
+            "redacted, but anything without one, such as a sign-in URL an agent "
+            "echoed to its screen, is not.\n"
             "Set FLEETVIEW_UI_HOST to 127.0.0.1, or FLEETVIEW_UI=0 to run headless."
         )
 
@@ -279,14 +284,21 @@ def create_ui_app(
     async def health(request: Request) -> dict[str, Any]:
         state = _state(request)
         fleet = getattr(state, "projection", None)
+        settings = request.app.state.settings
+        live = fleet.fleet.agent_count if fleet else 0
+        override = fleet.fleet.cap_override if fleet else None
         return {
             "status": "ok",
             "runId": state.run_id,
             "events": await state.store.count(),
-            "maxConcurrentAgents": request.app.state.settings.max_concurrent_active_agents,
+            **cap_health(settings),
+            # Over the cap is only legitimate under an acknowledged override;
+            # both facts are reported so neither has to be inferred.
+            "overCap": live > settings.max_concurrent_active_agents,
+            "capOverride": override.model_dump(by_alias=True, mode="json") if override else None,
             "pending": state.store.pending,
             "terminals": state.terminals.count,
-            "agents": fleet.fleet.agent_count if fleet else 0,
+            "agents": live,
             "uiClients": request.app.state.clients.count,
         }
 
@@ -296,7 +308,7 @@ def create_ui_app(
         fleet = getattr(_state(request), "projection", None)
         if fleet is None:
             raise HTTPException(status_code=503, detail="projection is not running")
-        return fleet.fleet.snapshot().model_dump(by_alias=True, mode="json")
+        return redact_obj(fleet.fleet.snapshot().model_dump(by_alias=True, mode="json"))
 
     @app.get("/v1/events")
     async def events(
@@ -313,7 +325,9 @@ def create_ui_app(
             run_id=run, agent_id=agent, event_type=type, grep=grep,
             after_id=after_id, limit=limit, newest=newest,
         )
-        return [event.to_wire() for event in found]
+        # The raw-payload drawer reads providerMetadata.raw from here: the
+        # vendor's verbatim hook JSON, tool inputs and outputs included.
+        return [redact_obj(event.to_wire()) for event in found]
 
     @app.get("/v1/terminals")
     async def terminals(request: Request) -> list[dict[str, Any]]:
@@ -326,11 +340,13 @@ def create_ui_app(
         bytes_: int = Query(65536, alias="bytes", ge=0, le=8 * 1024 * 1024),
         since: str | None = Query(None),
     ) -> Response:
-        """Raw ANSI, for xterm.js to replay.
+        """Raw ANSI, for xterm.js to replay, with known secret shapes scrubbed.
 
         Deliberately not stripped: the CLI's escape-sequence filter exists so a
         human can grep a log, and handing a terminal emulator the same output
-        would strip exactly the bytes it is built to render.
+        would strip exactly the bytes it is built to render. Redaction is a
+        different matter (:mod:`fleetview.redact`): the read can start mid-token,
+        so the bytes just before it are scanned too.
         """
         agent = _slug(agent_id)
         state = _state(request)
@@ -349,7 +365,9 @@ def create_ui_app(
             position = seek_back(segments, bytes_)
 
         payload = await asyncio.to_thread(read_from, segments, position[0], position[1])
-        return Response(content=payload, media_type="application/octet-stream")
+        before = await asyncio.to_thread(_lookbehind, position[0], position[1])
+        return Response(content=redact_bytes(payload, lookbehind=before),
+                        media_type="application/octet-stream")
 
     # --- the live feed -----------------------------------------------------
 
@@ -407,13 +425,25 @@ def create_ui_app(
         registry.add(websocket)
         settings = websocket.app.state.settings
         directory = agent_log_dir(settings, agent)
+        # One redactor per socket, for its whole life: a token split across
+        # two reads is held back and caught on the next one (item 7).
+        redactor = StreamRedactor()
+        idle_polls = 0
+
+        async def send(data: bytes) -> None:
+            if data:
+                await websocket.send_bytes(data)
+
         try:
             segments = await asyncio.to_thread(list_segments, directory)
             if segments:
                 start, offset = seek_back(segments, 65536)
                 backlog = await asyncio.to_thread(read_from, segments, start, offset)
+                redactor = StreamRedactor(
+                    lookbehind=await asyncio.to_thread(_lookbehind, start, offset)
+                )
                 if backlog:
-                    await websocket.send_bytes(backlog)
+                    await send(redactor.feed(backlog))
                 current, cursor = segments[-1], segments[-1].stat().st_size
             else:
                 current, cursor = None, 0
@@ -421,27 +451,38 @@ def create_ui_app(
             while True:
                 await asyncio.sleep(TERMINAL_POLL_MS / 1000.0)
                 live_segments = await asyncio.to_thread(list_segments, directory)
-                if not live_segments:
-                    continue
-                if current is None:
-                    current, cursor = live_segments[0], 0
-                if live_segments[-1] != current:
-                    # Re-listed every pass because the writer may have rotated
-                    # underneath us; following only the file we opened would go
-                    # quiet at the rotation while the agent kept talking.
-                    tail = await asyncio.to_thread(_read_at, current, cursor)
-                    if tail:
-                        await websocket.send_bytes(tail)
-                    current, cursor = live_segments[-1], 0
-                size = current.stat().st_size
-                if size > cursor:
-                    chunk = await asyncio.to_thread(_read_at, current, cursor)
-                    if chunk:
-                        await websocket.send_bytes(chunk)
-                    cursor = size
+                grew = False
+                if live_segments:
+                    if current is None:
+                        current, cursor = live_segments[0], 0
+                    if live_segments[-1] != current:
+                        # Re-listed every pass because the writer may have
+                        # rotated underneath us; following only the file we
+                        # opened would go quiet at the rotation while the
+                        # agent kept talking.
+                        tail = await asyncio.to_thread(_read_at, current, cursor)
+                        if tail:
+                            await send(redactor.feed(tail))
+                            grew = True
+                        current, cursor = live_segments[-1], 0
+                    size = current.stat().st_size
+                    if size > cursor:
+                        chunk = await asyncio.to_thread(_read_at, current, cursor)
+                        if chunk:
+                            await send(redactor.feed(chunk))
+                            grew = True
+                        cursor = size
+                # An idle agent whose last output ended on a possible token
+                # start (`sk`, `-----BEG`…) would otherwise sit one fragment
+                # short on screen until it printed again.
+                idle_polls = 0 if grew else idle_polls + 1
+                if redactor.pending and idle_polls >= REDACT_IDLE_FLUSH_POLLS:
+                    await send(redactor.flush())
         except (WebSocketDisconnect, RuntimeError, ConnectionError, OSError):
             pass
         finally:
+            with contextlib.suppress(Exception):
+                await send(redactor.flush())
             registry.discard(websocket)
 
     # --- the SPA, mounted last so it cannot shadow the API -----------------
@@ -458,6 +499,16 @@ def create_ui_app(
     return app
 
 
+def _lookbehind(path: Path, offset: int, size: int = StreamRedactor.CONTEXT) -> bytes:
+    """The raw bytes just before a read's start point, for redaction context
+    only. Never sent anywhere."""
+    if offset <= 0:
+        return b""
+    with open(path, "rb") as handle:
+        handle.seek(max(0, offset - size))
+        return handle.read(min(size, offset))
+
+
 def _read_at(path: Path, offset: int) -> bytes:
     with open(path, "rb") as handle:
         handle.seek(offset)
@@ -465,11 +516,12 @@ def _read_at(path: Path, offset: int) -> bytes:
 
 
 def _wrap_event(item: Any) -> dict[str, Any]:
-    return {"type": "event", "event": item.to_wire()}
+    return {"type": "event", "event": redact_obj(item.to_wire())}
 
 
 def _wrap_snapshot(item: Any) -> dict[str, Any]:
-    return {"type": "snapshot", "snapshot": item.model_dump(by_alias=True, mode="json")}
+    return {"type": "snapshot",
+            "snapshot": redact_obj(item.model_dump(by_alias=True, mode="json"))}
 
 
 async def _pump(subscription, sink: asyncio.Queue, wrap) -> None:

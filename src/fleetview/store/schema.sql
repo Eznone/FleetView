@@ -44,3 +44,39 @@ CREATE TABLE IF NOT EXISTS terminal_chunks (
 );
 
 CREATE INDEX IF NOT EXISTS idx_terminal_chunks_agent ON terminal_chunks (agent_id, id);
+
+-- The inter-agent mailbox (§5.5: MD's FIPA-lite speech acts + CAO's
+-- orchestration type). Written only through store/mailbox.py, on its own
+-- connection at synchronous=FULL: a message marked delivered must not evaporate.
+--
+-- A new *table* under CREATE TABLE IF NOT EXISTS is safe on an existing store
+-- with no migration system; a new *column* on an existing table would not be.
+-- That is why delivered_at and status are here from the first version.
+--
+-- `from`/`to` are SQL keywords, hence sender/recipient.
+CREATE TABLE IF NOT EXISTS messages (
+    id             TEXT    PRIMARY KEY,      -- re-seeing an id is a no-op (§5.5)
+    conversation   TEXT    NOT NULL,
+    in_reply_to    TEXT,
+    sender         TEXT    NOT NULL,
+    recipient      TEXT    NOT NULL,
+    act            TEXT    NOT NULL CHECK (act IN
+                       ('request','inform','propose','query','agree','refuse','done')),
+    orchestration  TEXT    NOT NULL CHECK (orchestration IN ('send_message','handoff','assign')),
+    subject        TEXT    NOT NULL DEFAULT '',
+    body           TEXT    NOT NULL,
+    hops           INTEGER NOT NULL DEFAULT 0,
+    requires_reply INTEGER NOT NULL DEFAULT 0,
+    needs_human    INTEGER NOT NULL DEFAULT 0,
+    -- queued -> delivering -> delivered -> acknowledged
+    -- escalated:   past the hop cap or addressed to `human`; never delivered
+    -- unconfirmed: typed into the pane but no UserPromptSubmit carried it;
+    --              never re-sent automatically (Phase 0 F2)
+    status         TEXT    NOT NULL CHECK (status IN
+                       ('queued','delivering','delivered','acknowledged','escalated','unconfirmed')),
+    created_at     TEXT    NOT NULL,
+    delivered_at   TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_messages_recipient_status
+    ON messages (recipient, status, created_at, id);

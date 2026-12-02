@@ -96,12 +96,17 @@ def build_envelope(hook_payload: dict, environ: dict[str, str]) -> dict:
     ``spawn/env.py``, which is applied after the session-marker strip precisely
     so a deliberate value like this survives it.
     """
-    return {
+    envelope = {
         "agentId": environ.get("FLEETVIEW_AGENT_ID"),
         "runId": environ.get("FLEETVIEW_RUN_ID"),
         "provider": environ.get("FLEETVIEW_PROVIDER", "claude"),
         "hook": hook_payload,
     }
+    # Set only by the attached brain's hook config (`fleetview brain init`).
+    # It asks the daemon to hand over waiting mail on UserPromptSubmit.
+    if environ.get("FLEETVIEW_ATTACHED") == "1":
+        envelope["attached"] = True
+    return envelope
 
 
 def decision_output(hook_payload: dict, reply: dict | None) -> str | None:
@@ -112,6 +117,21 @@ def decision_output(hook_payload: dict, reply: dict | None) -> str | None:
     """
     if not reply:
         return None
+
+    if hook_payload.get("hook_event_name") == "UserPromptSubmit":
+        # Return path (a) for the attached brain: worker results waiting in
+        # the mailbox join the prompt as context. This carries no permission
+        # decision of any kind.
+        context = reply.get("additionalContext")
+        if not context:
+            return None
+        return json.dumps({
+            "hookSpecificOutput": {
+                "hookEventName": "UserPromptSubmit",
+                "additionalContext": str(context),
+            }
+        })
+
     if hook_payload.get("hook_event_name") != "PreToolUse":
         return None
 

@@ -25,6 +25,15 @@ export function Header({
   const cap = snapshot.maxConcurrentAgents || 1;
   const load = Math.min(live.length / cap, 1);
   const synthetic = snapshot.agents.some((a) => a.synthetic);
+  // §8.5 requirement 1: past the cap is only legitimate under an acknowledged
+  // override, which is per spawn. Say which it is, and only while it is true.
+  const over = live.length > cap;
+  const override = over ? snapshot.capOverride ?? null : null;
+  const capLabel = !over
+    ? `cap ${cap}`
+    : override
+      ? `cap ${cap} · over by ${live.length - cap}, acknowledged`
+      : `cap ${cap} · over, no recorded override`;
 
   return (
     <header className="header">
@@ -40,11 +49,20 @@ export function Header({
         </span>
         <div className="meter" title={`${live.length} of ${cap} concurrent agents`}>
           <div
-            className={`meter-fill ${limited.length ? "limited" : ""}`}
+            className={`meter-fill ${limited.length ? "limited" : ""} ${over ? "over" : ""}`}
             style={{ width: `${Math.max(load * 100, 4)}%` }}
           />
         </div>
-        <span className="cap">cap {cap}</span>
+        <span
+          className={`cap ${over ? "over" : ""}`}
+          title={
+            override
+              ? `Override acknowledged at ${override.at} for ${override.agentId ?? "an agent"} (limit ${override.limit})`
+              : undefined
+          }
+        >
+          {capLabel}
+        </span>
       </div>
 
       <div className="header-right">

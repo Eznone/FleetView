@@ -14,10 +14,12 @@ import uvicorn
 from fleetview.bus import EventBus
 from fleetview.config import Settings
 from fleetview.daemon.app import create_app
+from fleetview.daemon.trust_watch import NullTrustWatcher, TrustWatcher
 from fleetview.daemon.ui_app import check_ui_host, check_ui_port, create_ui_app
 from fleetview.fsguard import require_fast_filesystem
 from fleetview.projection import ProjectionService
-from fleetview.store import EventStore, TerminalChunkStore, apply_schema, connect
+from fleetview.mailbox import DeliveryService, MailboxService, TmuxSender
+from fleetview.store import EventStore, MailboxStore, TerminalChunkStore, apply_schema, connect
 from fleetview.terminal.supervisor import NullTerminalSupervisor, TerminalSupervisor
 
 log = logging.getLogger(__name__)
@@ -124,6 +126,12 @@ async def serve(settings: Settings | None = None) -> None:
             terminals = NullTerminalSupervisor()
         await terminals.start()
 
+        if settings.trust_watch_enabled:
+            trust = TrustWatcher(settings, events=store, run_id=app.state.run_id)
+        else:
+            trust = NullTrustWatcher()
+        await trust.start()
+
         projection = None
         if settings.projection_enabled:
             projection = ProjectionService(
@@ -131,11 +139,31 @@ async def serve(settings: Settings | None = None) -> None:
             )
             await projection.start()
 
+        # The mailbox gets its own connection at synchronous=FULL; the event
+        # store keeps NORMAL. See store/mailbox.py for why they must differ.
+        mail_conn = await connect(settings.db_path, synchronous="FULL")
+        mailbox = MailboxService(
+            MailboxStore(mail_conn), events=store, run_id=app.state.run_id, settings=settings,
+        )
+        # Delivery is gated on the projection's idea of "idle". With no
+        # projection (the load gate's Phase 1 posture) there is no safe moment
+        # to type into a pane, so nothing is delivered and mail just queues.
+        delivery = None
+        if projection is not None:
+            delivery = DeliveryService(
+                settings, store=mailbox.store, events=store, run_id=app.state.run_id,
+                agent_state=projection.fleet.agent, bus=bus,
+                sender=TmuxSender(pause=settings.delivery_paste_pause_s),
+                pane_agents=app.state.pane_agents,
+            )
+            await delivery.start()
+
         app.state.store = store
         app.state.bus = bus
         app.state.chunks = chunks
         app.state.terminals = terminals
         app.state.projection = projection
+        app.state.mailbox = mailbox
 
         try:
             yield
@@ -153,8 +181,11 @@ async def serve(settings: Settings | None = None) -> None:
             ui_server = ui_holder.get("server")
             if ui_server is not None:
                 ui_server.should_exit = True
+            if delivery is not None:
+                await delivery.stop()   # reads the projection, so before it stops
             if projection is not None:
                 await projection.stop()
+            await trust.stop()      # emits into the store, so before it stops
             #
             # Terminals next: tearing a tap down detaches the pipe, drains the
             # FIFO, indexes the final byte range and emits tap-closed. Stopping
@@ -165,6 +196,7 @@ async def serve(settings: Settings | None = None) -> None:
             await terminals.stop()
             await store.stop()      # drains the queue; never drops buffered events
             await chunks.stop()     # ...and neither does this one
+            await mail_conn.close() # every mailbox write already committed
             await conn.close()      # checkpoints and removes the -wal/-shm files
             with contextlib.suppress(OSError):
                 settings.socket_path.unlink(missing_ok=True)
