@@ -4,7 +4,9 @@
 exactly what this is: an ordinary FastAPI app that uvicorn binds to
 ``~/.fleetview/daemon.sock`` rather than a TCP port. The socket's file
 permissions are the access control, and this app holds **every route that
-mutates anything** — ingest, tap attach, tap detach, cap-override record.
+mutates anything** — ingest, tap attach, tap detach, cap-override record, the
+mailbox. Since Phase 4 it also serves the fleet read surface
+(:mod:`fleetview.daemon.read_api`) to the native desktop app.
 
 That last sentence used to read "nothing is listening on the network".
 Phase 2 spends that, because a browser cannot dial an AF_UNIX socket
@@ -40,7 +42,8 @@ from fleetview.mailbox.service import MailboxError
 from fleetview.mcp.tools import format_inbox
 from fleetview.schema.events import EventType, FleetViewEvent
 from fleetview.schema.messages import Act, Message, Orchestration
-from fleetview.spawn.cap import ACKNOWLEDGEMENT, CAP_RULE, OVERRIDE_ENDPOINT, cap_health
+from fleetview.daemon.read_api import WebSocketRegistry, add_read_routes, fleet_health
+from fleetview.spawn.cap import ACKNOWLEDGEMENT, CAP_RULE, OVERRIDE_ENDPOINT
 from fleetview.spawn.tmux import TerminalTapError, find_agent_sessions
 from fleetview.terminal.supervisor import NullTerminalSupervisor
 from fleetview.store import EventStore
@@ -80,6 +83,7 @@ def create_app(
     app.state.terminals = NullTerminalSupervisor()
     app.state.mailbox = None
     app.state.projection = None
+    app.state.clients = WebSocketRegistry()
     #: Who has a tmux pane (push delivery) versus not (pull delivery). The
     #: tmux registry in the real daemon; replaced in tests.
     app.state.pane_agents = lambda: set(find_agent_sessions())
@@ -89,16 +93,15 @@ def create_app(
 
     @app.get("/v1/health")
     async def health(request: Request) -> dict[str, Any]:
-        return {
-            "status": "ok",
-            "runId": request.app.state.run_id,
-            "events": await request.app.state.store.count(),
-            **cap_health(request.app.state.settings),
-            # `pending` is the load gate's stall signal: a queue that grows
-            # monotonically is what "the daemon is not keeping up" looks like.
-            "pending": request.app.state.store.pending,
-            "terminals": request.app.state.terminals.count,
-        }
+        # `pending` in here is the load gate's stall signal: a queue that grows
+        # monotonically is what "the daemon is not keeping up" looks like.
+        return await fleet_health(request.app.state, request.app.state.settings,
+                                  request.app.state.clients)
+
+    # The fleet read surface -- snapshot, events, terminal history and the two
+    # live sockets -- for the native desktop app (Phase 4), which dials this
+    # socket directly. Shared with the TCP UI app while that still exists.
+    add_read_routes(app, state_of=lambda conn: conn.app.state)
 
     @app.post("/v1/events")
     async def ingest(request: Request) -> dict[str, Any]:

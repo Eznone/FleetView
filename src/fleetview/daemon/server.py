@@ -178,6 +178,8 @@ async def serve(settings: Settings | None = None) -> None:
             ui = ui_holder.get("app")
             if ui is not None:
                 await ui.state.clients.close_all()
+            # The desktop app's sockets, on the Unix socket: same reasoning.
+            await app.state.clients.close_all()
             ui_server = ui_holder.get("server")
             if ui_server is not None:
                 ui_server.should_exit = True
