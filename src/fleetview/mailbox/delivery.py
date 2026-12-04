@@ -37,6 +37,7 @@ from datetime import datetime, timezone
 from typing import Protocol
 
 from fleetview.config import Settings
+from fleetview.controlchars import strip_control
 from fleetview.schema.events import AgentState, EventType, FleetViewEvent
 from fleetview.schema.messages import Message
 from fleetview.store.mailbox import MailboxStore
@@ -64,14 +65,19 @@ def delivery_marker(message_id: str) -> str:
 
 def format_delivery(message: Message) -> str:
     """One line, marker first. Newlines would submit early (`send_prompt`
-    refuses them), and the marker is what confirmation looks for."""
+    refuses them), and the marker is what confirmation looks for.
+
+    Control and format characters are stripped after whitespace is folded.
+    The mailbox already refuses them in a subject or body; this also covers
+    the sender name and anything older in the store, so a message can never
+    reach `send_prompt` carrying a keystroke (fleetview.controlchars)."""
     reply = ", reply expected" if message.requires_reply else ""
     subject = f"{message.subject}: " if message.subject else ""
     text = (
         f"{delivery_marker(message.id)} from {message.sender} "
         f"({message.orchestration}/{message.act}{reply}) {subject}{message.body}"
     )
-    return _SPACE_RE.sub(" ", text).strip()
+    return strip_control(_SPACE_RE.sub(" ", text)).strip()
 
 
 class TmuxSender:

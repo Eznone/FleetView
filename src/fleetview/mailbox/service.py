@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from fleetview.config import Settings
+from fleetview.controlchars import control_chars, describe
 from fleetview.schema.events import EventType, FleetViewEvent
 from fleetview.schema.messages import BROADCAST, HUMAN, REPLY_OBLIGATING, Message
 from fleetview.store.mailbox import MailboxStore
@@ -63,6 +64,16 @@ class MailboxService:
             raise MailboxError("broadcast is not supported yet; address one agent")
         if incoming.recipient == incoming.sender:
             raise MailboxError("an agent cannot message itself")
+        # Tabs and newlines are ordinary text (delivery folds them to spaces).
+        # Any other control or format character could act as a keystroke in
+        # the receiving agent's pane (fleetview.controlchars): refused, not
+        # silently cleaned, so the sender learns its message was malformed.
+        bad = control_chars(incoming.subject + incoming.body, allow="\t\n\r")
+        if bad:
+            raise MailboxError(
+                f"message contains control or invisible formatting characters "
+                f"({describe(bad)}); send plain text"
+            )
         if len(incoming.subject) + len(incoming.body) > self._settings.message_max_chars:
             raise MailboxError(
                 f"message is over {self._settings.message_max_chars} characters. Write the "
