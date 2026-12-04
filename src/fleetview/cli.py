@@ -784,6 +784,27 @@ async def _demo_seed(settings: Settings, events) -> int:
     return len(events)
 
 
+@app.command("app")
+def desktop_app(
+    home: Path | None = typer.Option(
+        None, "--home", help="FleetView data directory (default: $FLEETVIEW_HOME or ~/.fleetview)."),
+    no_daemon: bool = typer.Option(
+        False, "--no-daemon", help="Don't start a daemon; only connect to a running one."),
+) -> None:
+    """Open the FleetView desktop window.
+
+    Starts a daemon for you if none is running (Unix socket only) and stops it
+    again when the window closes. A daemon that was already running is used as
+    it is and left running.
+    """
+    try:
+        from fleetview.desktop.app import main
+    except ImportError as exc:  # pragma: no cover - depends on the install
+        typer.secho(f"the desktop app needs PySide6: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(1) from exc
+    raise typer.Exit(main([], home=home, start=not no_daemon))
+
+
 @app.command()
 def daemon() -> None:
     """Run the FleetView daemon: the hook plane on a Unix socket, the UI on TCP."""
