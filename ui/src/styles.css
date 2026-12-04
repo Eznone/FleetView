@@ -49,6 +49,8 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
 }
 .meter-fill { height: 100%; background: var(--busy); transition: width .3s ease; }
 .meter-fill.limited { background: var(--fault); }
+.meter-fill.over { background: var(--fault); }
+.cap.over { color: var(--fault); }
 .cap { font-size: 11px; }
 .header-right { margin-left: auto; display: flex; align-items: center; gap: .6rem; }
 .ribbon {

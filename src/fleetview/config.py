@@ -27,6 +27,9 @@ DEFAULT_HOME = Path("~/.fleetview")
 #: acknowledgement. If you are about to raise the default because it felt low,
 #: re-read §8.4 first: the binding constraint on this project is scale, not
 #: throughput, and enforcement can arrive without notice.
+#:
+#: Enforced at spawn by :mod:`fleetview.spawn.cap`, which also explains why the
+#: environment can lower this but never raise it.
 DEFAULT_MAX_CONCURRENT_AGENTS = 3
 
 #: Terminal bytes are the one place a credential can appear as *content* rather
@@ -34,9 +37,11 @@ DEFAULT_MAX_CONCURRENT_AGENTS = 3
 #: run in a pane. FleetView never handles credentials (§8.5 requirement 3), but
 #: it does now record what an agent's screen said, verbatim and unredacted.
 #:
-#: Redaction is Phase 6. Until then the mitigations are these two modes and the
-#: retention cap, so they are not cosmetic — do not relax them to "fix" a
-#: permission error. Both are asserted by test.
+#: Redaction (:mod:`fleetview.redact`) scrubs known secret shapes from what the
+#: *browser* is sent. The files on disk stay byte-for-byte (§2.5), so for them
+#: the mitigations are still these two modes and the retention cap. They are not
+#: cosmetic -- do not relax them to "fix" a permission error. Both are asserted
+#: by test.
 DIR_MODE = 0o700
 FILE_MODE = 0o600
 
@@ -51,7 +56,13 @@ class Settings:
     """Resolved configuration. Built once at startup and passed down."""
 
     home: Path = field(default_factory=lambda: DEFAULT_HOME.expanduser())
+    #: The *effective* configured cap. Never above the default when built from
+    #: the environment -- see `from_env` and :mod:`fleetview.spawn.cap`.
     max_concurrent_active_agents: int = DEFAULT_MAX_CONCURRENT_AGENTS
+    #: What `FLEETVIEW_MAX_CONCURRENT_AGENTS` asked for when it asked for more
+    #: than the default and was clamped. Reported in health and by `spike`, so
+    #: an operator who set it is told it did nothing rather than left to assume.
+    max_concurrent_agents_requested: int | None = None
 
     #: Group-commit window for the event writer (§4.1 tier 1). Events are
     #: batched for at most this long before hitting disk, so ingest never waits
@@ -115,6 +126,42 @@ class Settings:
     #: These are object references, not bytes, so depth is nearly free.
     projection_bus_queue_size: int = 8192
 
+    # --- workspace-trust detection (§5.3) ----------------------------------
+
+    #: Watch new agents' panes for the trust dialog. Read-only: it issues
+    #: `capture-pane` and nothing else (:mod:`fleetview.daemon.trust_watch`).
+    trust_watch_enabled: bool = True
+    trust_scan_interval_ms: int = 1000
+    #: The dialog only appears at startup, so an agent is scanned for this
+    #: long after FleetView first sees it, then left alone -- unless the
+    #: dialog is showing, in which case scanning continues until it clears.
+    trust_scan_window_s: int = 120
+
+    # --- the mailbox (§5.5) and idle-gated delivery ------------------------
+
+    #: §5.5 / §6 clause 6: every reply increments `hops`, and past this the
+    #: message is escalated to the operator instead of delivered. Five lets a
+    #: request → reply → follow-up → reply → confirmation chain finish, and stops
+    #: two agents arguing in a loop well before they burn a real quota window.
+    mailbox_hop_cap: int = 5
+    #: §6 clause 4: large specs belong in a file, delegated by absolute path.
+    #: Anything longer is refused at send time with that remedy, which also
+    #: keeps a delivery to one typed line.
+    message_max_chars: int = 4000
+    #: How often the delivery loop looks for an idle receiver with mail.
+    delivery_tick_ms: int = 500
+    #: How long a typed message has to show up in a `UserPromptSubmit` before
+    #: it is marked `unconfirmed`. Live run 3 landed in 0.5 s after Enter.
+    delivery_confirm_timeout_s: float = 30.0
+    #: The pause between the literal text and `Enter` (Phase 0 F2: 3 s worked,
+    #: 1 s produced a malformed turn).
+    delivery_paste_pause_s: float = 3.0
+    #: `waiting_on_inbox` (§5.3): a receiver idle with undelivered mail for this
+    #: long. A healthy delivery takes one tick, the 3 s paste pause and about
+    #: 0.5 s to confirm. 15 s is several times that, so the state means "stuck",
+    #: not "about to be delivered".
+    inbox_stall_threshold_s: float = 15.0
+
     # --- the UI listener (§3.3, §4) ----------------------------------------
 
     #: Set false to run the daemon headless -- the Phase 1 posture, and what
@@ -123,9 +170,9 @@ class Settings:
     ui_enabled: bool = True
 
     #: Loopback only, and *enforced* rather than merely defaulted -- see
-    #: `fleetview.daemon.ui_app.check_ui_host`. The terminal plane serves
-    #: unredacted pane bytes (see DIR_MODE above), so a bind beyond 127.0.0.1
-    #: would put a sign-in URL an agent echoed onto the local network.
+    #: `fleetview.daemon.ui_app.check_ui_host`. Redaction only catches known
+    #: token shapes, so a bind beyond 127.0.0.1 would still put a sign-in URL
+    #: an agent echoed onto the local network.
     ui_host: str = "127.0.0.1"
     ui_port: int = 8420
 
@@ -221,14 +268,26 @@ class Settings:
         env = os.environ if environ is None else environ
         home = Path(env.get("FLEETVIEW_HOME", str(DEFAULT_HOME))).expanduser()
         cap = int(env.get("FLEETVIEW_MAX_CONCURRENT_AGENTS", DEFAULT_MAX_CONCURRENT_AGENTS))
+        if cap < 0:
+            raise ValueError(f"FLEETVIEW_MAX_CONCURRENT_AGENTS must be 0 or more (got {cap})")
+        # §8.5 requirement 1: raisable "only with explicit acknowledgement". An
+        # environment variable is not one -- it outlives the moment it was set
+        # and is invisible at the point of spawn. So the env can *lower* the
+        # cap, and a request above the default is clamped and remembered.
+        requested = None
+        if cap > DEFAULT_MAX_CONCURRENT_AGENTS:
+            requested, cap = cap, DEFAULT_MAX_CONCURRENT_AGENTS
         capture = env.get("FLEETVIEW_TERMINAL_CAPTURE", "1").strip().lower()
         ui = env.get("FLEETVIEW_UI", "1").strip().lower()
         projection = env.get("FLEETVIEW_PROJECTION", "1").strip().lower()
+        trust_watch = env.get("FLEETVIEW_TRUST_WATCH", "1").strip().lower()
         return cls(
             home=home,
             max_concurrent_active_agents=cap,
+            max_concurrent_agents_requested=requested,
             terminal_capture_enabled=capture not in _FALSY,
             projection_enabled=projection not in _FALSY,
+            trust_watch_enabled=trust_watch not in _FALSY,
             ui_enabled=ui not in _FALSY,
             ui_host=env.get("FLEETVIEW_UI_HOST", cls.ui_host),
             ui_port=int(env.get("FLEETVIEW_UI_PORT", cls.ui_port)),

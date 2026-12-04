@@ -17,10 +17,16 @@ dependencies = [
     # this project keeps finding. Pinned explicitly rather than via
     # `uvicorn[standard]`, which also drags in uvloop and httptools.
     "websockets>=12",
+    # fleetview-mcp (PROJECT_PLAN.md §3.3). The official SDK rather than a
+    # hand-rolled JSON-RPC loop: this server runs inside the operator's own
+    # Claude session, where a protocol bug is a hung tool call. v2 renamed
+    # FastMCP to MCPServer; the import is confined to fleetview/mcp/server.py.
+    "mcp>=2.3,<3",
 ]
 
 [project.scripts]
 fleetview = "fleetview.cli:app"
+fleetview-mcp = "fleetview.mcp.server:main"
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "pytest-asyncio>=0.23", "httpx>=0.27"]
@@ -39,8 +45,15 @@ asyncio_mode = "auto"
 # The load gate drives a real daemon for ~20s, so it is out of the default run
 # -- but it must stay routinely runnable (`pytest -m load`), because a gate run
 # once and then left to rot proves nothing about the code as it is now.
-addopts = "-m 'not load'"
+#
+# `live` is out of the default run for a different reason: it starts a real
+# model on the operator's own subscription. It also refuses unless
+# FLEETVIEW_LIVE=1 is set (fleetview.smoke.require_live), so selecting the
+# marker alone is not enough. One live run per session unless the operator
+# approves more.
+addopts = "-m 'not load and not live'"
 markers = [
     "load: sustained-throughput gate (PROJECT_PLAN.md §7). Run with `pytest -m load`.",
+    "live: starts a real model on the operator's subscription. Needs FLEETVIEW_LIVE=1 and FLEETVIEW_LIVE_MODEL.",
     "tmux: needs a real tmux binary.",
 ]

@@ -48,10 +48,21 @@ export interface FleetEdge {
   createdAt: string | null;
 }
 
+/** The last acknowledged spawn past the configured cap. Per spawn, not a
+ *  raised setting -- see `fleetview.spawn.cap`. */
+export interface CapOverride {
+  agentId: string | null;
+  configured: number;
+  limit: number;
+  liveAgents: number;
+  at: string;
+}
+
 export interface FleetSnapshot {
   runId: string | null;
   generatedAt: string;
   maxConcurrentAgents: number;
+  capOverride?: CapOverride | null;
   agents: AgentView[];
   edges: FleetEdge[];
 }

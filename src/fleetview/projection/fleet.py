@@ -19,8 +19,9 @@ from collections.abc import Iterable
 from datetime import datetime, timezone
 
 from fleetview.config import Settings
-from fleetview.projection.state import AgentView, FleetEdge, FleetSnapshot
+from fleetview.projection.state import AgentView, CapOverride, FleetEdge, FleetSnapshot
 from fleetview.schema.events import AgentState, EventType, FleetViewEvent
+from fleetview.spawn.cap import CAP_RULE
 
 log = logging.getLogger(__name__)
 
@@ -64,6 +65,23 @@ def _as_state(value: object) -> AgentState | None:
         return None
 
 
+def _cap_override(event: FleetViewEvent) -> CapOverride | None:
+    """Read an override record, or None if it is malformed. Never raises: a
+    bad row in the log must not be able to take the canvas down."""
+    payload = event.payload
+    try:
+        return CapOverride(
+            agent_id=event.agent_id,
+            configured=int(payload["configured"]),
+            limit=int(payload["limit"]),
+            live_agents=int(payload["live_agents"]),
+            at=event.timestamp,
+        )
+    except (KeyError, TypeError, ValueError):
+        log.info("ignoring malformed cap override: %r", payload)
+        return None
+
+
 class FleetProjection:
     """Live fleet state, folded from the event log."""
 
@@ -77,11 +95,22 @@ class FleetProjection:
         self._run_id = run_id
         self._agents: dict[str, AgentView] = {}
         self._edges: dict[str, FleetEdge] = {}
+        self._cap_override: CapOverride | None = None
 
     # --- the fold ----------------------------------------------------------
 
     def apply(self, event: FleetViewEvent) -> bool:
         """Fold one event in. True when something the canvas renders moved."""
+        if (
+            event.event_type is EventType.POLICY_RULE_UPDATED
+            and event.payload.get("rule") == CAP_RULE
+        ):
+            # Fleet-level, not agent-level: it names the agent it admitted,
+            # but folding it into that agent's view would make a node appear
+            # before the agent has said anything.
+            self._cap_override = _cap_override(event)
+            return self._cap_override is not None
+
         if event.agent_id is None:
             # Daemon-level bookkeeping with no agent to attribute it to.
             return False
@@ -226,7 +255,9 @@ class FleetProjection:
     def _message_sent(self, view: AgentView, event: FleetViewEvent) -> None:
         payload = event.payload
         target = payload.get("to")
-        if not target:
+        if not target or target == "human":
+            # Mail to the operator is escalated, never delivered, and has no
+            # node to point at. It surfaces as a human-intervention event.
             return
         source = str(payload.get("from") or event.agent_id)
         orchestration = str(payload.get("orchestration") or "send_message")
@@ -290,6 +321,7 @@ class FleetProjection:
             run_id=self._run_id,
             generated_at=datetime.now(timezone.utc),
             max_concurrent_agents=self._settings.max_concurrent_active_agents,
+            cap_override=self._cap_override.model_copy() if self._cap_override else None,
             agents=[v.model_copy(deep=True) for v in self._agents.values()],
             edges=[e.model_copy(deep=True) for e in self._edges.values()],
         )
@@ -301,8 +333,13 @@ class FleetProjection:
         """Replay the log from cold. Must land where `apply` would have."""
         self._agents.clear()
         self._edges.clear()
+        self._cap_override = None
         for event in events:
             self.apply(event)
+
+    @property
+    def cap_override(self) -> CapOverride | None:
+        return self._cap_override
 
     @property
     def agent_count(self) -> int:

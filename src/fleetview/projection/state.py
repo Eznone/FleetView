@@ -100,11 +100,27 @@ class FleetEdge(_Wire):
     created_at: datetime | None = None
 
 
+class CapOverride(_Wire):
+    """The most recent acknowledged spawn past the configured cap.
+
+    Overrides are per spawn (:mod:`fleetview.spawn.cap`), so this is a record
+    of the last time the operator went over, not a raised setting. The banner
+    shows it only while the live count is actually above the cap.
+    """
+
+    agent_id: str | None = None
+    configured: int
+    limit: int
+    live_agents: int
+    at: datetime
+
+
 class FleetSnapshot(_Wire):
     """Everything the canvas needs to draw itself from cold."""
 
     run_id: str | None = None
     generated_at: datetime
     max_concurrent_agents: int
+    cap_override: CapOverride | None = None
     agents: list[AgentView] = Field(default_factory=list)
     edges: list[FleetEdge] = Field(default_factory=list)
