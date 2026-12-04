@@ -70,6 +70,11 @@ class AgentView(_Wire):
     event_count: int = 0
     terminal_attached: bool = False
     last_message: str | None = None
+    #: Where `last_message` came from: "prompt", "permission" or "subagent".
+    #: F25: a permission notification outlived the prompt it described, so a
+    #: finished agent still read "Claude needs your permission". Knowing the
+    #: source lets the fold clear it once the agent moves on.
+    last_message_source: str | None = None
 
     #: Claude Code's own internal subagents, counted but deliberately NOT
     #: treated as delegated work. See `FleetProjection._subagent_stop`.

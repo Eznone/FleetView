@@ -16,6 +16,7 @@ from pathlib import Path
 
 import libtmux
 
+from fleetview.controlchars import control_chars, describe
 from fleetview.spawn.trust import is_trust_dialog
 
 #: Detached sessions default to 80x24. Some CLI TUIs fail to repaint after the
@@ -136,6 +137,15 @@ def send_prompt(session, text: str, *, pause: float = 3.0, sleep=time.sleep) -> 
     if not text or "\n" in text or text.startswith("-"):
         # A newline would submit early; a leading dash would be read as a flag.
         raise PromptRefusedError("prompt must be one line and must not start with '-'")
+    bad = control_chars(text)
+    if bad:
+        # `send-keys -l` delivers these as real keystrokes (DEL, Ctrl-U, ESC
+        # sequences...), which could edit the agent's input line rather than
+        # add to it -- e.g. erase it and start a `!` bash-mode command that
+        # runs without a permission prompt. Security audit, 2026-12-04.
+        raise PromptRefusedError(
+            f"refusing to type control or format characters into a pane ({describe(bad)})"
+        )
     pane = session.active_window.active_pane
     if pane is None:
         raise PromptRefusedError("session has no active pane")
