@@ -134,7 +134,17 @@ class FleetProjection:
         if metadata.get("synthetic"):
             view.synthetic = True
 
+        state_before = view.state
         self._dispatch(view, event)
+        if (
+            state_before is AgentState.WAITING_ON_HUMAN
+            and view.state is not AgentState.WAITING_ON_HUMAN
+            and view.last_message_source == "permission"
+        ):
+            # F25: the prompt was answered; its text no longer describes the
+            # agent and would read as if it were still blocked.
+            view.last_message = None
+            view.last_message_source = None
 
         after = _render_fingerprint(view)
         return before is None or before != after
@@ -155,6 +165,7 @@ class FleetProjection:
             view.state = AgentState.RUNNING
             if payload.get("prompt"):
                 view.last_message = str(payload["prompt"])
+                view.last_message_source = "prompt"
         elif kind is EventType.TOOL_REQUESTED:
             view.state = AgentState.RUNNING
             view.current_tool = payload.get("tool_name")
@@ -234,6 +245,7 @@ class FleetProjection:
             view.state = blocked
         if payload.get("message"):
             view.last_message = str(payload["message"])
+            view.last_message_source = "permission" if blocked is not None else "notification"
 
     def _subagent_stop(self, view: AgentView, payload: dict) -> None:
         """`SubagentStop` is not "the worker's task finished".
@@ -249,6 +261,7 @@ class FleetProjection:
         view.subagent_count += 1
         if payload.get("subagent_type"):
             view.last_message = f"subagent {payload['subagent_type']} finished"
+            view.last_message_source = "subagent"
 
     # --- edges (§5.5; seeded in Phase 2, real in Phase 3) ------------------
 

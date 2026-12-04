@@ -300,3 +300,26 @@ def test_a_repeated_event_does_not_report_a_render_change(fleet):
     assert fleet.apply(hook("PreToolUse", tool_name="Bash")) is True
     assert fleet.apply(hook("PreToolUse", tool_name="Bash")) is False
     assert fleet.agent("a1").event_count == 3
+
+
+# --- F25: a permission message must not outlive the prompt -------------------
+
+
+def test_an_answered_permission_prompt_clears_its_message(fleet):
+    """Gate 3a's screenshot: w1 finished, yet read 'Claude needs your permission'."""
+    fleet.apply(event(EventType.AGENT_READY))
+    fleet.apply(event(EventType.HUMAN_INTERVENTION_REQUESTED,
+                      payload={"blocked_state": "waiting_on_human",
+                               "message": "Claude needs your permission to use Bash"}))
+    assert fleet.agent("a1").last_message == "Claude needs your permission to use Bash"
+
+    fleet.apply(event(EventType.TOOL_REQUESTED, payload={"tool_name": "Write"}))
+    assert fleet.agent("a1").state is AgentState.RUNNING
+    assert fleet.agent("a1").last_message is None
+
+
+def test_a_prompt_message_survives_the_turn_it_started(fleet):
+    fleet.apply(event(EventType.AGENT_READY))
+    fleet.apply(event(EventType.TASK_STARTED, payload={"prompt": "refactor auth"}))
+    fleet.apply(event(EventType.TERMINAL_STATUS_CHANGED, payload={"status": "idle"}))
+    assert fleet.agent("a1").last_message == "refactor auth"
